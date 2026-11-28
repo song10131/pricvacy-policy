@@ -27,7 +27,7 @@ if not exist "tools\platform-tools\adb.exe" (
   powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; try { Invoke-WebRequest -UseBasicParsing -Uri 'https://dl.google.com/android/repository/platform-tools-latest-windows.zip' -OutFile 'tools\platform-tools.zip'; Expand-Archive -Force 'tools\platform-tools.zip' 'tools'; Remove-Item 'tools\platform-tools.zip' } catch { Write-Host ('[WARN] adb download failed: ' + $_.Exception.Message) }"
 )
 
-node src\open-browser.js --repeat --require-ip-change %*
+node src\open-browser.js --require-ip-change %*
 if errorlevel 1 goto :fail
 echo.
 echo This window will close in 5 seconds...

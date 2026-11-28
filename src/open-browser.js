@@ -32,7 +32,8 @@ const HELP = `
 창을 닫으면 이 세션의 쿠키 · 캐시 · 방문 기록은 모두 삭제되고,
 다음 실행은 다른 IP / 쿠키 / 브라우저 정보로 열립니다.
 시작 URL 을 주지 않으면 config/urls.txt 의 URL 을 탭으로 엽니다 (없으면 안내 페이지만).
---repeat 를 주면 브라우저를 닫을 때마다 새 IP·새 쿠키·새 브라우저로 다시 엽니다.
+첫 탭의 [세탁] 버튼을 누르면 새 IP·새 쿠키·새 브라우저 정보로 다시 엽니다.
+브라우저 창을 닫거나 [모니터링 끝내기] 를 누르면 끝납니다.
 
 IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 → (--require-ip-change 면) 반자동 순):
   phone   USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 새 IP 받기 (무료, 완전 자동)
@@ -41,8 +42,8 @@ IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 → (--require-ip-ch
   none    IP 를 바꾸지 않음
 
 옵션:
-  --repeat                 브라우저를 닫으면 새 IP 로 다시 열기 (첫 탭의 [모니터링 끝내기] 로 종료)
-  --max-sessions <n>       --repeat 일 때 최대 세션 수 (기본 0 = 제한 없음)
+  --repeat                 브라우저 창을 닫아도 끝내지 않고 세탁해서 다시 열기
+  --max-sessions <n>       최대 세션 수 (기본 0 = 제한 없음)
   --ip-mode <auto|phone|proxy|manual|none>  IP 변경 방법 (기본 auto)
   --require-ip-change      IP 를 바꿀 방법이 없으면 반자동으로 기다림 (없으면 같은 IP 로 열림)
   --max-ip-attempts <n>    새 IP 를 받을 때까지 폰 네트워크를 껐다 켜는 최대 횟수 (기본 5)
@@ -105,8 +106,11 @@ function buildHistoryHtml(current, history) {
       const c = r.ip ? counts.get(r.ip) : 0;
       const badge = c > 1 ? `<span class="badge red">중복 ${c}회</span>` : r.now ? '<span class="badge green">지금</span>' : '';
       const browser = String(r.browser || '').split(' / ').slice(0, 2).join(' · ');
+      const data = `data-time="${esc(r.now ? '지금' : fmtTime(r.time))}" data-ip="${esc(r.ip || '-')}" data-browser="${esc(
+        browser
+      )}" data-mark="${c > 1 ? `중복 ${c}회` : ''}"`;
       return (
-        `<tr class="${r.now ? 'now' : ''}${c > 1 ? ' dup' : ''}">` +
+        `<tr class="${r.now ? 'now' : ''}${c > 1 ? ' dup' : ''}" ${data}>` +
         `<td>${r.now ? '지금' : esc(fmtTime(r.time))}</td>` +
         `<td><span class="mono">${esc(r.ip || '-')}</span><div class="muted">${esc(browser)}</div></td>` +
         `<td>${badge}</td></tr>`
@@ -114,13 +118,13 @@ function buildHistoryHtml(current, history) {
     })
     .join('');
   return `<aside class="side">
-  <h2>최근 접속 IP 기록</h2>
+  <div class="sidehead"><h2>최근 접속 IP 기록</h2><button id="copyhist" class="small" type="button">기록 복사</button></div>
   ${summary}
   <div class="histwrap"><table class="hist">
     <thead><tr><th>시간</th><th>IP / 브라우저</th><th></th></tr></thead>
     <tbody>${body}</tbody>
   </table></div>
-  <p class="muted">전체 기록: output\\history.jsonl</p>
+  <p class="muted">마우스로 드래그해서 골라 복사할 수 있습니다 · 전체 기록: output\\history.jsonl</p>
 </aside>`;
 }
 
@@ -153,7 +157,14 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls, repeat = fa
             grid-template-columns:minmax(0,760px) 360px; gap:24px; justify-content:center; align-items:start; }
   main { min-width:0; }
   .side { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
-  .side h2 { margin:0 0 6px; font-size:15px; }
+  .side h2 { margin:0; font-size:15px; }
+  .sidehead { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }
+  .side, .hist, .hist td { user-select:text; -webkit-user-select:text; cursor:text; }
+  button.small { font-size:12px; padding:5px 10px; border-radius:8px; background:transparent; color:var(--accent);
+                 border:1px solid var(--line); cursor:pointer; }
+  .actions { display:flex; flex-wrap:wrap; gap:10px; margin:0 0 16px; }
+  .actions button { font-weight:600; }
+  button:disabled { opacity:.6; cursor:default; }
   .dupsum { margin:0 0 10px; font-size:13px; } .dupsum.ok { color:#067647; } .dupsum.bad { color:#b42318; }
   .histwrap { max-height:560px; overflow:auto; }
   table.hist { width:100%; border-collapse:collapse; font-size:13px; }
@@ -182,12 +193,16 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls, repeat = fa
   ul { margin:0; padding-left:20px; } a { color:var(--accent); }
   .note { margin-top:22px; padding:12px 14px; border-radius:10px; background:var(--card); border:1px solid var(--line); }
   .id { color:var(--muted); font-size:12px; margin-top:14px; }
-  .stop { margin-top:14px; background:transparent; color:#d92d20; border:1px solid #d92d20; }
+  .stop { background:transparent; color:#d92d20; border:1px solid #d92d20; }
   @media (max-width:480px) { dl div { grid-template-columns:1fr; gap:2px; } }
 </style></head>
 <body><div class="layout"><main>
   <h1>깨끗한 새 브라우저</h1>
   <p class="sub">쿠키 · 캐시 · 방문 기록이 전혀 없는 상태로 시작했습니다.</p>
+  <div class="actions">
+    <button id="renew" type="button">새 IP · 새 쿠키 · 새 브라우저로 세탁</button>
+    <button id="stop" class="stop" type="button">모니터링 끝내기</button>
+  </div>
   <dl>
     <div><dt>출구 IP</dt><dd><b>${esc(ip || '-')}</b><span class="badge ${ipBadge[0]}">${esc(ipBadge[1])}</span></dd></div>
     <div><dt>IP 변경</dt><dd>${methodRow}</dd></div>
@@ -199,14 +214,9 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls, repeat = fa
   </dl>
   <form id="go"><input id="u" type="text" inputmode="url" autocomplete="off" placeholder="방문할 주소 (예: news.naver.com)" autofocus><button>열기</button></form>
   ${links ? `<h2>바로가기</h2><ul>${links}</ul>` : ''}
-  ${
-    repeat
-      ? `<p class="note">다 봤으면 <b>브라우저 창을 닫으세요.</b> 이 세션의 쿠키 · 캐시 · 기록은 모두 삭제되고,
-  <b>바로 새 IP · 새 쿠키 · 새 브라우저 정보로 다시 열립니다.</b></p>
-  <button id="stop" class="stop" type="button">모니터링 끝내기 (다시 열지 않고 종료)</button>`
-      : `<p class="note">모니터링이 끝나면 <b>브라우저 창을 닫으세요.</b> 이 세션의 쿠키 · 캐시 · 기록은 모두 삭제되고,
-  다음에 다시 실행하면 또 다른 IP · 쿠키 · 브라우저 정보로 열립니다.</p>`
-  }
+  <p class="note">다 봤으면 위의 <b>[세탁]</b>을 누르세요. 이 세션의 쿠키 · 캐시 · 기록을 모두 지우고
+  <b>새 IP · 새 쿠키 · 새 브라우저 정보로 네이버를 다시 엽니다.</b><br>
+  ${repeat ? '브라우저 창을 닫아도 세탁해서 다시 엽니다. 끝내려면 [모니터링 끝내기]를 누르세요.' : '브라우저 창을 닫거나 [모니터링 끝내기]를 누르면 프로그램이 끝납니다.'}</p>
   <p class="id">세션 ${esc(runId)}</p>
 </main>
 ${current ? buildHistoryHtml(current, history) : ''}
@@ -219,11 +229,33 @@ ${current ? buildHistoryHtml(current, history) : ''}
     if (!/^https?:\\/\\//i.test(v)) v = 'https://' + v;
     location.href = v;
   });
+  function act(name, btn, label) {
+    document.querySelectorAll('.actions button').forEach(function (b) { b.disabled = true; });
+    btn.textContent = label;
+    if (window.admonAction) window.admonAction(name);
+  }
+  var renew = document.getElementById('renew');
+  renew.addEventListener('click', function () { act('renew', renew, '세탁하는 중... 잠시 후 새 창이 열립니다'); });
   var stop = document.getElementById('stop');
-  if (stop) stop.addEventListener('click', function () {
-    stop.disabled = true;
-    stop.textContent = '종료하는 중...';
-    if (window.admonStop) window.admonStop();
+  stop.addEventListener('click', function () { act('stop', stop, '종료하는 중...'); });
+
+  // 접속 기록 복사 (탭으로 구분 → 엑셀/메모장에 붙여넣기 가능)
+  var copyBtn = document.getElementById('copyhist');
+  if (copyBtn) copyBtn.addEventListener('click', function () {
+    var TAB = String.fromCharCode(9), NL = String.fromCharCode(10);
+    var lines = [['시간', 'IP', '브라우저', '표시'].join(TAB)];
+    document.querySelectorAll('.hist tbody tr').forEach(function (tr) {
+      lines.push([tr.dataset.time, tr.dataset.ip, tr.dataset.browser, tr.dataset.mark].join(TAB));
+    });
+    var ta = document.createElement('textarea');
+    ta.value = lines.join(NL);
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand('copy'); } catch (e) {}
+    ta.remove();
+    copyBtn.textContent = ok ? '복사됨 ✓' : '복사 실패 - 드래그해서 복사하세요';
+    setTimeout(function () { copyBtn.textContent = '기록 복사'; }, 2000);
   });
 </script>
 </body></html>`;
@@ -283,13 +315,16 @@ async function runSession(o, { urls, ipSetup, control, hooks }) {
 
   // 첫 탭: 세션 정보 (+ 반복 모드면 [모니터링 끝내기] 버튼)
   const info = await context.newPage();
-  if (o.repeat) {
-    await info.exposeBinding('admonStop', (source) => {
-      if (source.frame.url() !== 'about:blank') return; // 안내 페이지에서 누른 것만 받음
+  info.on('pageerror', (e) => warn(`[경고] 첫 탭 화면 스크립트 오류 (버튼이 안 될 수 있음): ${e.message}`));
+  // 첫 탭의 [세탁] / [모니터링 끝내기] 버튼 → 프로그램으로 전달 (첫 탭 안내 페이지에서 누른 것만 받음)
+  await info.exposeBinding('admonAction', (source, name) => {
+    if (source.frame.url() !== 'about:blank' || !control.finish) return;
+    if (name === 'renew') control.finish('renew');
+    if (name === 'stop') {
       control.stop = true;
-      if (control.finish) control.finish('stopped');
-    });
-  }
+      control.finish('stopped');
+    }
+  });
   const history = loadHistory(o.outDir, HISTORY_SHOWN - 1);
   const current = { time: new Date().toISOString(), ip, ipMode: ipSetup.mode, browser: profile.summary };
   const used = ip ? history.filter((h) => h.ip === ip).length : 0;
@@ -307,13 +342,9 @@ async function runSession(o, { urls, ipSetup, control, hooks }) {
   }
   await front.bringToFront().catch(() => {});
 
-  log('\n브라우저가 열렸습니다. 모니터링이 끝나면 브라우저 창을 닫으세요.');
-  if (o.repeat) {
-    log('(창을 닫으면 이 세션의 데이터는 모두 삭제되고, 새 IP·새 쿠키·새 브라우저로 바로 다시 열립니다.');
-    log(' 완전히 끝내려면 첫 탭의 [모니터링 끝내기] 버튼을 누르거나 이 검은 창을 닫으세요.)');
-  } else {
-    log('(창을 닫으면 이 세션의 쿠키·캐시·방문 기록은 모두 삭제됩니다)');
-  }
+  log('\n브라우저가 열렸습니다.');
+  log('  - 다 봤으면 첫 탭의 [세탁] → 새 IP·새 쿠키·새 브라우저로 다시 열림');
+  log(`  - ${o.repeat ? '브라우저 창을 닫아도 세탁해서 다시 열림, ' : '브라우저 창 닫기 또는 '}[모니터링 끝내기] → 종료`);
   if (hooks.onReady) await hooks.onReady({ browser, context, profile, proxy, ip, info, control });
 
   const reason = await done;
@@ -336,15 +367,14 @@ async function runSession(o, { urls, ipSetup, control, hooks }) {
   });
 
   log(`\n쿠키      : 이번 세션에서 받은 쿠키 ${cookieLine(cookies)}`);
-  log('완료      : 브라우저를 닫았습니다. 이 세션의 쿠키·캐시·방문 기록은 모두 삭제되었습니다.');
-  if (!o.repeat) log('            다음에 다시 실행하면 다른 IP·쿠키·브라우저 정보로 열립니다.');
+  log('정리      : 이 세션의 쿠키·캐시·방문 기록을 모두 삭제했습니다.');
   return { runId, ip, proxy, profile, cookies, reason };
 }
 
 /**
  * @param {string[]} argv
  * @param {{onReady?: (s:object) => any}} [hooks]  테스트용: 창이 열린 직후 호출
- * @returns 반복 모드면 세션 결과 배열, 아니면 세션 결과 하나
+ * @returns 세션 결과 배열 (종료 사유 reason: renew | closed | stopped | disconnected | timeout | interrupted)
  */
 async function run(argv, hooks = {}) {
   const o = parseArgs(argv, ARG_SPEC);
@@ -369,14 +399,17 @@ async function run(argv, hooks = {}) {
     for (let n = 1; ; n++) {
       const r = await runSession(o, { urls, ipSetup, control, hooks });
       if (r) results.push(r);
-      if (!r || !o.repeat || control.stop || (o.maxSessions > 0 && n >= o.maxSessions)) break;
-      log('\n▶ 새 IP · 새 쿠키 · 새 브라우저 정보로 다시 엽니다...');
+      // [세탁] 을 눌렀거나, --repeat 에서 창을 닫았으면 → 전부 새로 바꿔서 다시 열기
+      const again =
+        r && !control.stop && (r.reason === 'renew' || (o.repeat && ['closed', 'disconnected', 'timeout'].includes(r.reason)));
+      if (!again || (o.maxSessions > 0 && n >= o.maxSessions)) break;
+      log('\n▶ 세탁: 새 IP · 새 쿠키 · 새 브라우저 정보로 다시 엽니다...');
     }
   } finally {
     process.off('SIGINT', onSigint);
   }
-  if (o.repeat) log(`\n모니터링을 끝냈습니다. (브라우저 세션 ${results.length}번)`);
-  return o.repeat ? results : results[0] || null;
+  log(`\n모니터링을 끝냈습니다. (브라우저 세션 ${results.length}번)`);
+  return results;
 }
 
 if (require.main === module) {
