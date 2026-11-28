@@ -1,0 +1,18 @@
+# 이 파일을 config/proxies.txt 로 복사한 뒤 실제 프록시를 넣으세요.
+#   cp config/proxies.example.txt config/proxies.txt
+#
+# 한 줄에 프록시 하나. 실행할 때마다 "직전 실행과 다른" 프록시를 무작위로 고르고,
+# 실제 출구 IP를 확인해서 직전 IP와 같거나 연결이 안 되면 다른 프록시로 다시 시도합니다.
+#
+# 지원 형식:
+#   http://아이디:비밀번호@호스트:포트
+#   https://호스트:포트
+#   socks5://호스트:포트            (Chromium 제약: SOCKS는 인증 없는 것만 가능)
+#   호스트:포트                      (http 로 간주)
+#   호스트:포트:아이디:비밀번호      (프록시 업체에서 흔히 주는 형식, http 로 간주)
+#
+# 요청마다 IP가 바뀌는 회전형(rotating) 게이트웨이 하나만 쓰는 경우 그 주소 한 줄만 넣어도 됩니다.
+#
+# http://user1:pass1@proxy1.example.com:8000
+# proxy2.example.com:8000:user2:pass2
+# 203.0.113.10:3128

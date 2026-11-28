@@ -1,0 +1,42 @@
+# 광고 요청/광고 프레임으로 판정할 도메인 목록. 한 줄에 하나.
+#   도메인            → 그 도메인과 모든 하위 도메인
+#   도메인/경로접두사  → 그 도메인에서 해당 경로로 시작하는 요청만
+# 필요에 맞게 추가·삭제하세요.
+
+# Google
+doubleclick.net
+googlesyndication.com
+googleadservices.com
+adservice.google.com
+adtrafficquality.google
+googletagservices.com
+2mdn.net
+
+# 국내 광고 플랫폼
+veta.naver.com
+adcr.naver.com
+display.ad.daum.net
+analytics.ad.daum.net
+t1.daumcdn.net/kas/
+mediacategory.com
+mobon.net
+dable.io
+adop.cc
+realclick.co.kr
+
+# 글로벌 애드테크
+amazon-adsystem.com
+criteo.com
+criteo.net
+taboola.com
+outbrain.com
+adnxs.com
+rubiconproject.com
+pubmatic.com
+openx.net
+casalemedia.com
+adsrvr.org
+teads.tv
+smartadserver.com
+moatads.com
+media.net

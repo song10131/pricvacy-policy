@@ -1,0 +1,5 @@
+node_modules/
+output/
+.state/
+# 프록시 계정 정보가 들어가므로 커밋하지 않습니다
+config/proxies.txt
