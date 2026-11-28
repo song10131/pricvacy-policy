@@ -1,14 +1,20 @@
 {
   "name": "ad-monitor",
   "version": "1.0.0",
-  "description": "실행할 때마다 새 IP·새 쿠키·새 브라우저 정보로 광고 노출을 관찰하는 모니터링 도구",
-  "main": "src/monitor.js",
-  "bin": { "ad-monitor": "src/monitor.js" },
+  "description": "실행할 때마다 새 IP·새 쿠키·새 브라우저 정보로 광고 노출을 확인하는 도구 (수동/자동 모드)",
+  "main": "src/open-browser.js",
+  "bin": {
+    "ad-monitor": "src/monitor.js",
+    "ad-browser": "src/open-browser.js"
+  },
   "scripts": {
+    "browser": "node src/open-browser.js",
     "start": "node src/monitor.js",
     "setup": "playwright install chromium"
   },
-  "engines": { "node": ">=18" },
+  "engines": {
+    "node": ">=18"
+  },
   "license": "UNLICENSED",
   "private": true,
   "dependencies": {

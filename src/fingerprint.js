@@ -102,7 +102,19 @@ function mobileUA(major) {
   );
 }
 
-function buildOnce({ engineVersion, device, locale, timezoneId }) {
+// 창을 띄우는 모드에서 브라우저 창 테두리/탭/주소창이 차지하는 크기 (Playwright 기준)
+const WINDOW_INSETS = { width: 16, height: 88 };
+
+/** fit(실제 모니터의 사용 가능 영역)이 있으면 창이 화면 밖으로 넘치지 않게 뷰포트를 줄입니다. */
+function fitViewport(viewport, fit) {
+  if (!fit) return viewport;
+  return {
+    width: Math.max(320, Math.min(viewport.width, fit.width - WINDOW_INSETS.width)),
+    height: Math.max(400, Math.min(viewport.height, fit.height - WINDOW_INSETS.height)),
+  };
+}
+
+function buildOnce({ engineVersion, device, locale, timezoneId, fit }) {
   const realMajor = engineMajor(engineVersion);
   if (!realMajor) throw new Error(`브라우저 엔진 버전을 알 수 없습니다: ${engineVersion}`);
   const major = realMajor - randInt(0, 2);
@@ -113,7 +125,7 @@ function buildOnce({ engineVersion, device, locale, timezoneId }) {
   let profile;
   if (isMobile) {
     const screen = pick(MOBILE_SCREENS);
-    const viewport = { width: screen.width, height: screen.height - randInt(80, 130) };
+    const viewport = fitViewport({ width: screen.width, height: screen.height - randInt(80, 130) }, fit);
     profile = {
       deviceType: 'mobile',
       os: 'Android',
@@ -133,10 +145,13 @@ function buildOnce({ engineVersion, device, locale, timezoneId }) {
     const osDef = weighted(DESKTOP_OS);
     const browser = weighted(osDef.browsers).name;
     const screen = pick(osDef.screens);
-    const viewport = {
-      width: screen.width,
-      height: screen.height - randInt(osDef.chromeUiHeight[0], osDef.chromeUiHeight[1]),
-    };
+    const viewport = fitViewport(
+      {
+        width: screen.width,
+        height: screen.height - randInt(osDef.chromeUiHeight[0], osDef.chromeUiHeight[1]),
+      },
+      fit
+    );
     const ua = desktopUA(osDef, browser, major);
     profile = {
       deviceType: 'desktop',
@@ -176,11 +191,12 @@ function buildOnce({ engineVersion, device, locale, timezoneId }) {
  * @param {string} [p.locale]
  * @param {string} [p.timezoneId]
  * @param {string} [p.avoidKey]     직전 실행 프로필 key (같은 프로필이면 다시 뽑음)
+ * @param {{width:number,height:number}} [p.fit]  실제 모니터의 사용 가능 영역 (창 띄우는 모드)
  */
-function generateProfile({ engineVersion, device = 'any', locale = 'ko-KR', timezoneId = 'Asia/Seoul', avoidKey } = {}) {
+function generateProfile({ engineVersion, device = 'any', locale = 'ko-KR', timezoneId = 'Asia/Seoul', avoidKey, fit } = {}) {
   let profile;
   for (let i = 0; i < 30; i++) {
-    profile = buildOnce({ engineVersion, device, locale, timezoneId });
+    profile = buildOnce({ engineVersion, device, locale, timezoneId, fit });
     if (profile.key !== avoidKey) return profile;
   }
   return profile;

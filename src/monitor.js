@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 'use strict';
 /**
- * 광고 모니터링 실행기
+ * 자동 광고 모니터링 실행기 (창 없이 백그라운드로 페이지를 돌며 광고를 기록)
+ * 직접 눈으로 보며 모니터링하려면 open-browser.js (수동 모드)를 쓰세요.
  *
  * 한 번 "실행(run)"할 때마다:
  *   1) IP      : 프록시 목록에서 직전 실행과 다른 프록시를 골라 실제 출구 IP 를 확인
@@ -14,14 +15,29 @@
  */
 const fs = require('node:fs');
 const path = require('node:path');
-const crypto = require('node:crypto');
-const { chromium } = require('playwright');
 
-const { generateProfile } = require('./fingerprint');
-const { loadProxies, toPlaywrightProxy, pickProxy } = require('./proxy');
+const { loadProxies } = require('./proxy');
 const { loadAdPatterns, createAdMatcher, autoScroll, findAdSlots, collectAdFrames, trunc } = require('./adDetect');
-
-const ROOT = path.resolve(__dirname, '..');
+const {
+  ROOT,
+  log,
+  warn,
+  sleep,
+  firstLine,
+  parseArgs,
+  loadUrls,
+  checkProxySetup,
+  readJson,
+  writeJson,
+  appendHistory,
+  makeRunId,
+  displayPath,
+  openFreshSession,
+  printIdentity,
+  saveState,
+  summarizeCookies,
+  cookieLine,
+} = require('./common');
 
 const HELP = `
 사용법: node src/monitor.js [옵션] [URL ...]
@@ -49,219 +65,24 @@ URL 을 주지 않으면 config/urls.txt 의 URL 을 사용합니다.
   -h, --help               도움말
 `;
 
-// ---------------------------------------------------------------- 옵션
-
-function parseArgs(argv) {
-  const o = {
-    urlsFile: path.join(ROOT, 'config/urls.txt'),
-    proxiesFile: path.join(ROOT, 'config/proxies.txt'),
+const ARG_SPEC = {
+  defaults: {
     adDomainsFile: path.join(ROOT, 'config/ad-domains.txt'),
-    outDir: path.join(ROOT, 'output'),
-    stateFile: path.join(ROOT, '.state/last-run.json'),
     runs: 1,
     interval: 0,
-    device: 'any',
-    locale: 'ko-KR',
-    timezone: 'Asia/Seoul',
     waitMs: 5000,
-    ipCheckUrl: 'https://api.ipify.org?format=json',
-    maxProxyAttempts: 5,
     maxAdShots: 20,
-    requireProxy: false,
-    headed: false,
-    chromiumPath: process.env.CHROMIUM_PATH || undefined,
-    urls: [],
-  };
-  const valueOpts = {
+  },
+  values: {
     '--runs': 'runs',
     '--interval': 'interval',
-    '--device': 'device',
-    '--locale': 'locale',
-    '--timezone': 'timezone',
     '--wait': 'waitMs',
-    '--urls': 'urlsFile',
-    '--proxies': 'proxiesFile',
     '--ad-domains': 'adDomainsFile',
-    '--out': 'outDir',
-    '--state': 'stateFile',
-    '--ip-check-url': 'ipCheckUrl',
-    '--max-proxy-attempts': 'maxProxyAttempts',
     '--max-ad-shots': 'maxAdShots',
-    '--chromium-path': 'chromiumPath',
-  };
-  const pathOpts = new Set(['urlsFile', 'proxiesFile', 'adDomainsFile', 'outDir', 'stateFile', 'chromiumPath']);
-  const intOpts = new Set(['runs', 'interval', 'waitMs', 'maxProxyAttempts', 'maxAdShots']);
-
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '-h' || arg === '--help') o.help = true;
-    else if (arg === '--headed') o.headed = true;
-    else if (arg === '--require-proxy') o.requireProxy = true;
-    else if (arg.startsWith('--')) {
-      const eq = arg.indexOf('=');
-      const name = eq === -1 ? arg : arg.slice(0, eq);
-      const key = valueOpts[name];
-      if (!key) throw new Error(`알 수 없는 옵션: ${name} (--help 참고)`);
-      const value = eq === -1 ? argv[++i] : arg.slice(eq + 1);
-      if (value === undefined || value === '') throw new Error(`${name} 에 값이 필요합니다`);
-      if (intOpts.has(key)) {
-        const n = Number(value);
-        if (!Number.isInteger(n) || n < 0) throw new Error(`${name} 는 0 이상의 정수여야 합니다: ${value}`);
-        o[key] = n;
-      } else {
-        o[key] = pathOpts.has(key) ? path.resolve(value) : value;
-      }
-    } else {
-      o.urls.push(arg);
-    }
-  }
-  if (!['any', 'desktop', 'mobile'].includes(o.device)) throw new Error(`--device 는 any|desktop|mobile 중 하나: ${o.device}`);
-  if (o.runs < 1) throw new Error('--runs 는 1 이상이어야 합니다');
-  if (o.maxProxyAttempts < 1) o.maxProxyAttempts = 1;
-  return o;
-}
-
-function loadUrls(o) {
-  let urls = o.urls;
-  if (!urls.length && fs.existsSync(o.urlsFile)) {
-    urls = fs
-      .readFileSync(o.urlsFile, 'utf8')
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('#'));
-  }
-  for (const u of urls) {
-    let ok = false;
-    try {
-      ok = ['http:', 'https:'].includes(new URL(u).protocol);
-    } catch {
-      /* 아래에서 처리 */
-    }
-    if (!ok) throw new Error(`잘못된 URL: ${u}`);
-  }
-  return urls;
-}
-
-// ---------------------------------------------------------------- 상태/유틸
-
-const sha = (s) => crypto.createHash('sha256').update(String(s)).digest('hex');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const log = (...a) => console.log(...a);
-const warn = (...a) => console.warn(...a);
-
-function readJson(file) {
-  try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch {
-    return null;
-  }
-}
-
-function writeJson(file, data) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
-  fs.renameSync(tmp, file);
-}
-
-function makeRunId() {
-  const d = new Date();
-  const p = (n) => String(n).padStart(2, '0');
-  return (
-    `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-` +
-    `${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}-` +
-    crypto.randomBytes(2).toString('hex')
-  );
-}
-
-function displayPath(p) {
-  const rel = path.relative(process.cwd(), p);
-  return rel && !rel.startsWith('..') && !path.isAbsolute(rel) ? rel : p;
-}
-
-const firstLine = (e) => String((e && e.message) || e).split('\n')[0];
-
-// ---------------------------------------------------------------- IP / 세션
-
-async function checkExitIp(context, url) {
-  const page = await context.newPage();
-  try {
-    const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
-    if (!resp || !resp.ok()) throw new Error(`IP 확인 응답 오류 (HTTP ${resp ? resp.status() : '없음'})`);
-    const text = (await resp.text()).trim();
-    try {
-      const j = JSON.parse(text);
-      return String(j.ip || j.query || j.origin || text).trim();
-    } catch {
-      return text.slice(0, 64);
-    }
-  } finally {
-    await page.close().catch(() => {});
-  }
-}
-
-/**
- * 새 IP + 새 브라우저 프로필 + 빈 쿠키 저장소를 가진 세션을 엽니다.
- */
-async function openFreshSession(o, proxies, prev, track) {
-  const triedKeys = new Set();
-  const attempts = proxies.length ? Math.min(proxies.length, o.maxProxyAttempts) : 1;
-  const errors = [];
-
-  for (let attempt = 1; attempt <= attempts; attempt++) {
-    const proxy = proxies.length ? pickProxy(proxies, { triedKeys, lastKey: prev && prev.proxyKey }) : null;
-    if (proxies.length && !proxy) break;
-    if (proxy) triedKeys.add(proxy.key);
-
-    let browser;
-    try {
-      browser = await chromium.launch({
-        headless: !o.headed,
-        proxy: toPlaywrightProxy(proxy),
-        executablePath: o.chromiumPath,
-      });
-      track(browser);
-
-      const profile = generateProfile({
-        engineVersion: browser.version(),
-        device: o.device,
-        locale: o.locale,
-        timezoneId: o.timezone,
-        avoidKey: prev && prev.profileKey,
-      });
-      // storageState 를 주지 않으므로 쿠키/localStorage/캐시가 모두 빈 상태로 시작
-      const context = await browser.newContext(profile.contextOptions);
-
-      let ip = null;
-      if (o.ipCheckUrl !== 'none') {
-        try {
-          ip = await checkExitIp(context, o.ipCheckUrl);
-        } catch (e) {
-          if (proxy) throw new Error(`프록시 연결/IP 확인 실패: ${firstLine(e)}`);
-          warn(`[경고] 출구 IP 확인 실패 (계속 진행): ${firstLine(e)}`);
-        }
-        const moreLeft = proxies.length > 0 && attempt < attempts && triedKeys.size < proxies.length;
-        if (ip && prev && prev.ip === ip && moreLeft) {
-          throw new Error(`출구 IP(${ip})가 직전 실행과 같음`);
-        }
-      }
-
-      // IP 확인 페이지에서 받은 쿠키가 있으면 지우고, 빈 상태인지 확인
-      await context.clearCookies();
-      const leftover = await context.cookies();
-      if (leftover.length) throw new Error('새 세션의 쿠키 저장소가 비어 있지 않습니다');
-
-      return { browser, context, profile, proxy, ip, attempts: attempt };
-    } catch (e) {
-      const msg = `${proxy ? proxy.label : '직접 연결'} → ${firstLine(e)}`;
-      errors.push(msg);
-      warn(`[재시도] ${msg}`);
-      if (browser) await browser.close().catch(() => {});
-      track(null);
-    }
-  }
-  throw new Error(`사용 가능한 세션을 열지 못했습니다:\n  - ${errors.join('\n  - ')}`);
-}
+  },
+  flags: { '--headed': 'headed' },
+  ints: ['runs', 'interval', 'waitMs', 'maxAdShots'],
+};
 
 // ---------------------------------------------------------------- 페이지 모니터링
 
@@ -309,35 +130,6 @@ async function monitorUrl(context, url, { index, runDir, o, adMatcher }) {
   return result;
 }
 
-function summarizeCookies(cookies, prevCookieKeys) {
-  const prevSet = new Set(prevCookieKeys || []);
-  const list = cookies.map((c) => {
-    const valueHash = sha(c.value).slice(0, 12);
-    return {
-      domain: c.domain,
-      name: c.name,
-      valuePreview: c.value.length > 16 ? `${c.value.slice(0, 16)}…` : c.value,
-      valueHash,
-      // 8자 이상 값은 식별자(사용자 ID 등)로 간주. "1", "true" 같은 고정값은 비교에서 제외
-      identifier: c.value.length >= 8,
-      key: `${c.domain}|${c.name}|${valueHash}`,
-    };
-  });
-  const identifiers = list.filter((c) => c.identifier);
-  const same = identifiers.filter((c) => prevSet.has(c.key));
-  const byDomain = {};
-  for (const c of list) byDomain[c.domain] = (byDomain[c.domain] || 0) + 1;
-  return {
-    total: list.length,
-    identifierCount: identifiers.length,
-    sameAsLastRunCount: prevCookieKeys ? same.length : null,
-    sameAsLastRun: same.map(({ domain, name }) => ({ domain, name })),
-    byDomain,
-    list: list.map(({ key, ...rest }) => rest),
-    _keys: identifiers.map((c) => c.key),
-  };
-}
-
 // ---------------------------------------------------------------- 실행 1회
 
 async function runOnce(n, o, ctx) {
@@ -348,15 +140,10 @@ async function runOnce(n, o, ctx) {
   const startedAt = new Date().toISOString();
 
   log(`\n=== 실행 #${n}  (${runId}) ===`);
-  const session = await openFreshSession(o, proxies, prev, track);
+  const session = await openFreshSession(o, proxies, prev, { track });
   const { browser, context, profile, proxy, ip } = session;
   fs.mkdirSync(runDir, { recursive: true });
-
-  const ipChanged = ip && prev && prev.ip ? ip !== prev.ip : null;
-  log(`IP        : ${ip || '(확인 안 함)'}${prev && prev.ip ? `  (직전: ${prev.ip} → ${ipChanged ? '변경됨' : '같음!'})` : ''}`);
-  log(`프록시    : ${proxy ? proxy.label : '없음 (직접 연결)'}`);
-  log(`브라우저  : ${profile.summary}`);
-  log(`UA        : ${profile.userAgent}`);
+  const ipChanged = printIdentity(session, prev);
 
   const pages = [];
   let cookies;
@@ -376,15 +163,12 @@ async function runOnce(n, o, ctx) {
     await browser.close().catch(() => {});
     track(null);
   }
-
-  log(
-    `쿠키      : ${cookies.total}개 (식별자형 ${cookies.identifierCount}개` +
-      (cookies.sameAsLastRunCount === null ? ', 첫 실행)' : `, 직전 실행과 같은 값 ${cookies.sameAsLastRunCount}개)`)
-  );
+  log(`쿠키      : ${cookieLine(cookies)}`);
 
   const { _keys: cookieKeys, ...cookieReport } = cookies;
   const report = {
     runId,
+    mode: 'auto',
     startedAt,
     finishedAt: new Date().toISOString(),
     identity: {
@@ -408,29 +192,18 @@ async function runOnce(n, o, ctx) {
     cookies: cookieReport,
   };
   writeJson(path.join(runDir, 'report.json'), report);
-
-  writeJson(o.stateFile, {
+  saveState(o, { runId, ip, proxy, profile, cookieKeys });
+  appendHistory(o.outDir, {
     runId,
+    mode: 'auto',
     time: report.finishedAt,
     ip,
-    proxyKey: proxy ? proxy.key : null,
-    profileKey: profile.key,
-    cookieKeys,
+    proxy: report.identity.proxy,
+    browser: profile.summary,
+    cookies: cookies.total,
+    cookiesSameAsLastRun: cookies.sameAsLastRunCount,
+    pages: pages.map((p) => ({ url: p.url, ok: p.ok, adRequests: p.adRequestCount, adSlots: (p.adSlots || []).length })),
   });
-
-  fs.appendFileSync(
-    path.join(o.outDir, 'history.jsonl'),
-    JSON.stringify({
-      runId,
-      time: report.finishedAt,
-      ip,
-      proxy: report.identity.proxy,
-      browser: profile.summary,
-      cookies: cookies.total,
-      cookiesSameAsLastRun: cookies.sameAsLastRunCount,
-      pages: pages.map((p) => ({ url: p.url, ok: p.ok, adRequests: p.adRequestCount, adSlots: (p.adSlots || []).length })),
-    }) + '\n'
-  );
 
   log(`결과      : ${displayPath(path.join(runDir, 'report.json'))}`);
   return report;
@@ -439,23 +212,18 @@ async function runOnce(n, o, ctx) {
 // ---------------------------------------------------------------- main
 
 async function main() {
-  const o = parseArgs(process.argv.slice(2));
+  const o = parseArgs(process.argv.slice(2), ARG_SPEC);
   if (o.help) {
     log(HELP);
     return;
   }
+  if (o.runs < 1) throw new Error('--runs 는 1 이상이어야 합니다');
 
   const urls = loadUrls(o);
   if (!urls.length) throw new Error(`모니터링할 URL 이 없습니다. 명령행에 URL 을 주거나 ${o.urlsFile} 에 적어 주세요.`);
 
   const proxies = loadProxies(o.proxiesFile, warn);
-  if (!proxies.length) {
-    if (o.requireProxy) throw new Error(`프록시가 없습니다 (${o.proxiesFile}). --require-proxy 때문에 중단합니다.`);
-    warn('[경고] 프록시 목록이 없어 IP 는 바뀌지 않습니다. 쿠키와 브라우저 정보만 매번 새로 바뀝니다.');
-    warn(`       IP 도 바꾸려면 config/proxies.example.txt 를 참고해 ${o.proxiesFile} 를 만드세요.`);
-  } else if (proxies.length === 1) {
-    warn('[안내] 프록시가 1개입니다. 회전형(rotating) 게이트웨이가 아니면 IP 가 같을 수 있습니다.');
-  }
+  checkProxySetup(proxies, o);
 
   const adMatcher = createAdMatcher(loadAdPatterns(o.adDomainsFile));
   fs.mkdirSync(o.outDir, { recursive: true });
@@ -493,4 +261,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { parseArgs, summarizeCookies };
+module.exports = { main };
