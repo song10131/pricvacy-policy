@@ -26,7 +26,13 @@ const DEFAULTS = {
   timezone: 'Asia/Seoul',
   ipCheckUrl: 'https://api.ipify.org?format=json',
   maxProxyAttempts: 5,
-  requireProxy: false,
+  ipMode: 'auto', // auto | phone | proxy | none
+  adbPath: undefined,
+  adbSerial: undefined,
+  adbMethod: 'auto', // auto | airplane | data
+  maxIpAttempts: 5,
+  avoidRecent: 100,
+  requireIpChange: false,
   headed: false,
   chromiumPath: process.env.CHROMIUM_PATH || undefined,
 };
@@ -41,10 +47,17 @@ const COMMON_VALUES = {
   '--out': 'outDir',
   '--ip-check-url': 'ipCheckUrl',
   '--max-proxy-attempts': 'maxProxyAttempts',
+  '--ip-mode': 'ipMode',
+  '--adb-path': 'adbPath',
+  '--adb-serial': 'adbSerial',
+  '--adb-method': 'adbMethod',
+  '--max-ip-attempts': 'maxIpAttempts',
+  '--avoid-recent': 'avoidRecent',
   '--chromium-path': 'chromiumPath',
 };
-const COMMON_FLAGS = { '--require-proxy': 'requireProxy' };
-const PATH_KEYS = new Set(['urlsFile', 'proxiesFile', 'stateFile', 'outDir', 'adDomainsFile', 'chromiumPath']);
+// --require-proxy 는 예전 이름 (--require-ip-change 와 같음)
+const COMMON_FLAGS = { '--require-ip-change': 'requireIpChange', '--require-proxy': 'requireIpChange' };
+const PATH_KEYS = new Set(['urlsFile', 'proxiesFile', 'stateFile', 'outDir', 'adDomainsFile', 'chromiumPath', 'adbPath']);
 
 const log = (...a) => console.log(...a);
 const warn = (...a) => console.warn(...a);
@@ -62,7 +75,7 @@ function parseArgs(argv, { defaults = {}, values = {}, flags = {}, ints = [] } =
   const o = { ...DEFAULTS, ...defaults, urls: [] };
   const valueMap = { ...COMMON_VALUES, ...values };
   const flagMap = { ...COMMON_FLAGS, ...flags };
-  const intKeys = new Set(['maxProxyAttempts', ...ints]);
+  const intKeys = new Set(['maxProxyAttempts', 'maxIpAttempts', 'avoidRecent', ...ints]);
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -87,7 +100,10 @@ function parseArgs(argv, { defaults = {}, values = {}, flags = {}, ints = [] } =
     }
   }
   if (!['any', 'desktop', 'mobile'].includes(o.device)) throw new Error(`--device 는 any|desktop|mobile 중 하나: ${o.device}`);
+  if (!['auto', 'phone', 'proxy', 'none'].includes(o.ipMode)) throw new Error(`--ip-mode 는 auto|phone|proxy|none 중 하나: ${o.ipMode}`);
+  if (!['auto', 'airplane', 'data'].includes(o.adbMethod)) throw new Error(`--adb-method 는 auto|airplane|data 중 하나: ${o.adbMethod}`);
   if (o.maxProxyAttempts < 1) o.maxProxyAttempts = 1;
+  if (o.maxIpAttempts < 1) o.maxIpAttempts = 1;
   return o;
 }
 
@@ -111,17 +127,6 @@ function loadUrls(o) {
     if (!ok) throw new Error(`잘못된 URL: ${u}`);
   }
   return urls;
-}
-
-/** 프록시 설정 상태를 안내하고, --require-proxy 인데 없으면 중단합니다. */
-function checkProxySetup(proxies, o) {
-  if (!proxies.length) {
-    if (o.requireProxy) throw new Error(`프록시가 없습니다 (${o.proxiesFile}). --require-proxy 때문에 중단합니다.`);
-    warn('[경고] 프록시 목록이 없어 IP 는 바뀌지 않습니다. 쿠키와 브라우저 정보만 매번 새로 바뀝니다.');
-    warn(`       IP 도 바꾸려면 config/proxies.example.txt 를 참고해 ${o.proxiesFile} 를 만드세요.`);
-  } else if (proxies.length === 1) {
-    warn('[안내] 프록시가 1개입니다. 회전형(rotating) 게이트웨이가 아니면 IP 가 같을 수 있습니다.');
-  }
 }
 
 function readJson(file) {
@@ -192,10 +197,12 @@ async function measureScreen(browser) {
 /**
  * 새 IP + 새 브라우저 프로필 + 빈 쿠키 저장소를 가진 세션을 엽니다.
  * - 프록시: 직전 실행에 쓴 것을 피해서 무작위 선택, 출구 IP 를 실제로 확인
- * - 연결 실패 또는 출구 IP 가 직전 실행과 같으면 다른 프록시로 재시도
+ * - 연결 실패 또는 출구 IP 가 직전/최근 실행과 같으면 다른 프록시로 재시도
  * - 브라우저는 매번 새 임시 프로필로 뜨고, 종료하면 그 프로필은 통째로 삭제됩니다
+ * @param {Set<string>} [avoidIps]  피할 IP (기본: 직전 실행 IP)
  */
-async function openFreshSession(o, proxies, prev, { track = () => {}, fitToScreen = false } = {}) {
+async function openFreshSession(o, proxies, prev, { track = () => {}, fitToScreen = false, avoidIps } = {}) {
+  const avoid = avoidIps || new Set(prev && prev.ip ? [prev.ip] : []);
   const triedKeys = new Set();
   const attempts = proxies.length ? Math.min(proxies.length, o.maxProxyAttempts) : 1;
   const errors = [];
@@ -235,8 +242,8 @@ async function openFreshSession(o, proxies, prev, { track = () => {}, fitToScree
           warn(`[경고] 출구 IP 확인 실패 (계속 진행): ${firstLine(e)}`);
         }
         const moreLeft = proxies.length > 0 && attempt < attempts && triedKeys.size < proxies.length;
-        if (ip && prev && prev.ip === ip && moreLeft) {
-          throw new Error(`출구 IP(${ip})가 직전 실행과 같음`);
+        if (ip && avoid.has(ip) && moreLeft) {
+          throw new Error(`출구 IP(${ip})가 ${prev && prev.ip === ip ? '직전 실행' : '최근 실행'}과 같음`);
         }
       }
 
@@ -258,10 +265,10 @@ async function openFreshSession(o, proxies, prev, { track = () => {}, fitToScree
 }
 
 /** 세션 정보를 콘솔에 출력 */
-function printIdentity({ ip, proxy, profile }, prev) {
+function printIdentity({ ip, profile }, prev, ipMethod) {
   const ipChanged = ip && prev && prev.ip ? ip !== prev.ip : null;
   log(`IP        : ${ip || '(확인 안 함)'}${prev && prev.ip ? `  (직전: ${prev.ip} → ${ipChanged ? '변경됨' : '같음!'})` : ''}`);
-  log(`프록시    : ${proxy ? proxy.label : '없음 (직접 연결)'}`);
+  log(`IP 변경   : ${ipMethod || '없음 (IP 가 바뀌지 않음)'}`);
   log(`브라우저  : ${profile.summary}`);
   log(`UA        : ${profile.userAgent}`);
   return ipChanged;
@@ -326,7 +333,6 @@ module.exports = {
   firstLine,
   parseArgs,
   loadUrls,
-  checkProxySetup,
   readJson,
   writeJson,
   appendHistory,

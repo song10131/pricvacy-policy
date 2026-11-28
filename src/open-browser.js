@@ -8,13 +8,12 @@
  * 창을 닫으면 이 세션의 쿠키 · 캐시 · 방문 기록은 임시 프로필과 함께 모두 삭제되고,
  * 다음 실행은 또 다른 IP / 쿠키 / 브라우저 정보로 열립니다.
  */
-const { loadProxies } = require('./proxy');
+const { prepareIpChange, renewIpWithPhone, loadRecentIps, describeIpMethod } = require('./ipchange');
 const {
   log,
   warn,
   parseArgs,
   loadUrls,
-  checkProxySetup,
   readJson,
   appendHistory,
   makeRunId,
@@ -33,7 +32,19 @@ const HELP = `
 다음 실행은 다른 IP / 쿠키 / 브라우저 정보로 열립니다.
 시작 URL 을 주지 않으면 config/urls.txt 의 URL 을 탭으로 엽니다 (없으면 안내 페이지만).
 
+IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 순으로 찾음):
+  phone   USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 새 IP 받기 (무료)
+  proxy   config/proxies.txt 의 프록시 사용
+  none    IP 를 바꾸지 않음
+
 옵션:
+  --ip-mode <auto|phone|proxy|none>  IP 변경 방법 (기본 auto)
+  --require-ip-change      IP 를 바꿀 방법이 없으면 열지 않음
+  --max-ip-attempts <n>    새 IP 를 받을 때까지 폰 네트워크를 껐다 켜는 최대 횟수 (기본 5)
+  --avoid-recent <n>       최근 n 번의 실행에서 쓴 IP 는 다시 쓰지 않음 (기본 100, 0 이면 직전 IP 만)
+  --adb-method <auto|airplane|data>  폰에서 끊는 방법: 비행기모드 / 모바일 데이터 (기본 auto)
+  --adb-path <경로>        adb 실행 파일 (기본: tools/platform-tools → PATH)
+  --adb-serial <값>        폰이 여러 대일 때 사용할 기기 시리얼
   --device <any|desktop|mobile>   기기 종류 (기본 any: PC 60% / 모바일 40%)
   --locale <값>            브라우저 언어 (기본 ko-KR)
   --timezone <값>          시간대 (기본 Asia/Seoul) - 프록시 지역과 맞추는 것을 권장
@@ -42,7 +53,6 @@ const HELP = `
   --state <파일>           직전 실행 정보 파일 (기본 .state/last-run.json)
   --ip-check-url <URL|none>  출구 IP 확인 주소 (기본 https://api.ipify.org?format=json)
   --max-proxy-attempts <n> 프록시 재시도 최대 횟수 (기본 5)
-  --require-proxy          프록시가 없으면 열지 않음 (IP 변경을 반드시 보장하고 싶을 때)
   --close-after <초>       지정한 시간이 지나면 자동으로 닫기 (기본 0 = 직접 닫을 때까지)
   --headless               창 없이 실행 (테스트용)
   --chromium-path <경로>   사용할 Chromium 실행 파일 (환경변수 CHROMIUM_PATH 도 가능)
@@ -60,7 +70,7 @@ const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
 /** 첫 탭에 보여줄 세션 정보 페이지 (네트워크 요청 없이 로컬에서 그림) */
-function buildInfoHtml({ runId, ip, prevIp, proxy, profile, urls }) {
+function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
   const o = profile.contextOptions;
   let ipBadge;
   if (!ip) ipBadge = ['gray', '확인 안 함'];
@@ -68,9 +78,9 @@ function buildInfoHtml({ runId, ip, prevIp, proxy, profile, urls }) {
   else if (ip !== prevIp) ipBadge = ['green', `직전 ${prevIp} → 변경됨`];
   else ipBadge = ['red', '직전 실행과 같은 IP'];
 
-  const proxyRow = proxy
-    ? esc(proxy.label)
-    : '<span class="warn">없음 — 프록시를 설정하지 않아 IP 가 바뀌지 않습니다 (config/proxies.txt)</span>';
+  const methodRow = ipMethod
+    ? esc(ipMethod)
+    : '<span class="warn">없음 — 폰(USB 테더링)이나 프록시가 없어 IP 가 바뀌지 않습니다</span>';
   const links = urls.map((u) => `<li><a href="${esc(u)}">${esc(u)}</a></li>`).join('');
 
   return `<!doctype html>
@@ -110,7 +120,7 @@ function buildInfoHtml({ runId, ip, prevIp, proxy, profile, urls }) {
   <p class="sub">쿠키 · 캐시 · 방문 기록이 전혀 없는 상태로 시작했습니다.</p>
   <dl>
     <div><dt>출구 IP</dt><dd><b>${esc(ip || '-')}</b><span class="badge ${ipBadge[0]}">${esc(ipBadge[1])}</span></dd></div>
-    <div><dt>프록시</dt><dd>${proxyRow}</dd></div>
+    <div><dt>IP 변경</dt><dd>${methodRow}</dd></div>
     <div><dt>브라우저</dt><dd>${esc(profile.summary)}</dd></div>
     <div><dt>User-Agent</dt><dd class="mono">${esc(profile.userAgent)}</dd></div>
     <div><dt>화면</dt><dd>${o.screen.width}×${o.screen.height}, 픽셀 비율 ${o.deviceScaleFactor}, ${o.isMobile ? '모바일 (터치)' : 'PC'}</dd></div>
@@ -176,16 +186,18 @@ async function run(argv, hooks = {}) {
   if (o.headless) o.headed = false;
 
   const urls = loadUrls(o);
-  const proxies = loadProxies(o.proxiesFile, warn);
-  checkProxySetup(proxies, o);
-
+  const ipSetup = await prepareIpChange(o);
   const prev = readJson(o.stateFile);
+  const avoidIps = loadRecentIps(o, prev);
   const runId = makeRunId();
   log(`\n=== 깨끗한 브라우저 열기  (${runId}) ===`);
 
-  const session = await openFreshSession(o, proxies, prev, { fitToScreen: true });
+  // 폰 테더링이면 브라우저를 열기 전에 통신사에서 새 IP 를 받아 둠
+  const renewal = ipSetup.mode === 'phone' ? await renewIpWithPhone(o, ipSetup.phone, avoidIps) : null;
+  const session = await openFreshSession(o, ipSetup.proxies, prev, { fitToScreen: true, avoidIps });
   const { browser, context, profile, proxy, ip } = session;
-  printIdentity(session, prev);
+  const ipMethod = describeIpMethod(ipSetup, { proxy, renewal });
+  printIdentity(session, prev, ipMethod);
   log('쿠키      : 0개 (완전히 빈 상태로 시작)');
 
   // 바로 저장해 둬서, 창을 닫기 전에 프로그램이 강제 종료돼도 다음 실행은 이번과 다르게 열리도록 함
@@ -197,7 +209,7 @@ async function run(argv, hooks = {}) {
   });
 
   const info = await context.newPage();
-  await info.setContent(buildInfoHtml({ runId, ip, prevIp: prev && prev.ip, proxy, profile, urls }));
+  await info.setContent(buildInfoHtml({ runId, ip, prevIp: prev && prev.ip, ipMethod, profile, urls }));
   for (const u of urls) {
     const p = await context.newPage();
     p.goto(u, { timeout: 60000 }).catch((e) => warn(`[경고] ${u} 열기 실패: ${String(e.message).split('\n')[0]}`));
@@ -219,6 +231,7 @@ async function run(argv, hooks = {}) {
     mode: 'manual',
     time: new Date().toISOString(),
     ip,
+    ipMode: ipSetup.mode,
     proxy: proxy ? proxy.label : null,
     browser: profile.summary,
     cookies: cookies.total,

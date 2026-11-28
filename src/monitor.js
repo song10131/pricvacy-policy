@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { loadProxies } = require('./proxy');
+const { prepareIpChange, renewIpWithPhone, loadRecentIps, describeIpMethod } = require('./ipchange');
 const { loadAdPatterns, createAdMatcher, autoScroll, findAdSlots, collectAdFrames, trunc } = require('./adDetect');
 const {
   ROOT,
@@ -26,7 +26,6 @@ const {
   firstLine,
   parseArgs,
   loadUrls,
-  checkProxySetup,
   readJson,
   writeJson,
   appendHistory,
@@ -59,7 +58,12 @@ URL 을 주지 않으면 config/urls.txt 의 URL 을 사용합니다.
   --ip-check-url <URL|none>  출구 IP 확인 주소 (기본 https://api.ipify.org?format=json)
   --max-proxy-attempts <n> 프록시 재시도 최대 횟수 (기본 5)
   --max-ad-shots <n>       페이지당 광고 요소 스크린샷 최대 개수 (기본 20)
-  --require-proxy          프록시가 없으면 실행하지 않음 (IP 변경을 반드시 보장하고 싶을 때)
+  --ip-mode <auto|phone|proxy|none>  IP 변경 방법 (기본 auto: USB 테더링 폰 → 프록시 순으로 찾음)
+  --require-ip-change      IP 를 바꿀 방법이 없으면 실행하지 않음
+  --max-ip-attempts <n>    새 IP 를 받을 때까지 폰 네트워크를 껐다 켜는 최대 횟수 (기본 5)
+  --avoid-recent <n>       최근 n 번의 실행에서 쓴 IP 는 다시 쓰지 않음 (기본 100)
+  --adb-method <auto|airplane|data>  폰에서 끊는 방법 (기본 auto)
+  --adb-path <경로>        adb 실행 파일 / --adb-serial <값> 폰이 여러 대일 때 기기 시리얼
   --headed                 브라우저 창을 띄워서 실행
   --chromium-path <경로>   사용할 Chromium 실행 파일 (환경변수 CHROMIUM_PATH 도 가능)
   -h, --help               도움말
@@ -133,17 +137,20 @@ async function monitorUrl(context, url, { index, runDir, o, adMatcher }) {
 // ---------------------------------------------------------------- 실행 1회
 
 async function runOnce(n, o, ctx) {
-  const { urls, proxies, adMatcher, track } = ctx;
+  const { urls, ipSetup, adMatcher, track } = ctx;
   const prev = readJson(o.stateFile);
+  const avoidIps = loadRecentIps(o, prev);
   const runId = makeRunId();
   const runDir = path.join(o.outDir, runId);
   const startedAt = new Date().toISOString();
 
   log(`\n=== 실행 #${n}  (${runId}) ===`);
-  const session = await openFreshSession(o, proxies, prev, { track });
+  const renewal = ipSetup.mode === 'phone' ? await renewIpWithPhone(o, ipSetup.phone, avoidIps) : null;
+  const session = await openFreshSession(o, ipSetup.proxies, prev, { track, avoidIps });
   const { browser, context, profile, proxy, ip } = session;
+  const ipMethod = describeIpMethod(ipSetup, { proxy, renewal });
   fs.mkdirSync(runDir, { recursive: true });
-  const ipChanged = printIdentity(session, prev);
+  const ipChanged = printIdentity(session, prev, ipMethod);
 
   const pages = [];
   let cookies;
@@ -175,6 +182,8 @@ async function runOnce(n, o, ctx) {
       ip,
       previousIp: (prev && prev.ip) || null,
       ipChangedFromLastRun: ipChanged,
+      ipMode: ipSetup.mode,
+      ipMethod,
       proxy: proxy ? proxy.label : null,
       proxyAttempts: session.attempts,
       profile: {
@@ -198,6 +207,7 @@ async function runOnce(n, o, ctx) {
     mode: 'auto',
     time: report.finishedAt,
     ip,
+    ipMode: ipSetup.mode,
     proxy: report.identity.proxy,
     browser: profile.summary,
     cookies: cookies.total,
@@ -222,8 +232,7 @@ async function main() {
   const urls = loadUrls(o);
   if (!urls.length) throw new Error(`모니터링할 URL 이 없습니다. 명령행에 URL 을 주거나 ${o.urlsFile} 에 적어 주세요.`);
 
-  const proxies = loadProxies(o.proxiesFile, warn);
-  checkProxySetup(proxies, o);
+  const ipSetup = await prepareIpChange(o);
 
   const adMatcher = createAdMatcher(loadAdPatterns(o.adDomainsFile));
   fs.mkdirSync(o.outDir, { recursive: true });
@@ -241,7 +250,7 @@ async function main() {
   let failed = 0;
   for (let n = 1; n <= o.runs; n++) {
     try {
-      await runOnce(n, o, { urls, proxies, adMatcher, track });
+      await runOnce(n, o, { urls, ipSetup, adMatcher, track });
     } catch (e) {
       failed++;
       warn(`[실패] 실행 #${n}: ${e.message}`);
