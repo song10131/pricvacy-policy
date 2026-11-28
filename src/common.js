@@ -26,7 +26,7 @@ const DEFAULTS = {
   timezone: 'Asia/Seoul',
   ipCheckUrl: 'https://api.ipify.org?format=json',
   maxProxyAttempts: 5,
-  ipMode: 'auto', // auto | phone | proxy | none
+  ipMode: 'auto', // auto | phone | proxy | manual | none
   adbPath: undefined,
   adbSerial: undefined,
   adbMethod: 'auto', // auto | airplane | data
@@ -100,7 +100,9 @@ function parseArgs(argv, { defaults = {}, values = {}, flags = {}, ints = [] } =
     }
   }
   if (!['any', 'desktop', 'mobile'].includes(o.device)) throw new Error(`--device 는 any|desktop|mobile 중 하나: ${o.device}`);
-  if (!['auto', 'phone', 'proxy', 'none'].includes(o.ipMode)) throw new Error(`--ip-mode 는 auto|phone|proxy|none 중 하나: ${o.ipMode}`);
+  if (!['auto', 'phone', 'proxy', 'manual', 'none'].includes(o.ipMode)) {
+    throw new Error(`--ip-mode 는 auto|phone|proxy|manual|none 중 하나: ${o.ipMode}`);
+  }
   if (!['auto', 'airplane', 'data'].includes(o.adbMethod)) throw new Error(`--adb-method 는 auto|airplane|data 중 하나: ${o.adbMethod}`);
   if (o.maxProxyAttempts < 1) o.maxProxyAttempts = 1;
   if (o.maxIpAttempts < 1) o.maxIpAttempts = 1;
@@ -142,6 +144,21 @@ function writeJson(file, data) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
   fs.renameSync(tmp, file);
+}
+
+/** 최근 n 개의 실행 기록 (최신이 앞). 깨진 줄은 건너뜀 */
+function loadHistory(outDir, n) {
+  const file = path.join(outDir, 'history.jsonl');
+  if (!n || !fs.existsSync(file)) return [];
+  const out = [];
+  for (const line of fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-n)) {
+    try {
+      out.push(JSON.parse(line));
+    } catch {
+      /* 깨진 줄 무시 */
+    }
+  }
+  return out.reverse();
 }
 
 function appendHistory(outDir, entry) {
@@ -336,6 +353,7 @@ module.exports = {
   readJson,
   writeJson,
   appendHistory,
+  loadHistory,
   makeRunId,
   displayPath,
   checkExitIp,

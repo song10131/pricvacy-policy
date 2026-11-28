@@ -8,7 +8,7 @@
  * 창을 닫으면 이 세션의 쿠키 · 캐시 · 방문 기록은 임시 프로필과 함께 모두 삭제되고,
  * 다음 실행은 또 다른 IP / 쿠키 / 브라우저 정보로 열립니다.
  */
-const { prepareIpChange, renewIpWithPhone, loadRecentIps, describeIpMethod } = require('./ipchange');
+const { prepareIpChange, obtainNewIp, loadRecentIps, describeIpMethod } = require('./ipchange');
 const {
   log,
   warn,
@@ -16,6 +16,7 @@ const {
   loadUrls,
   readJson,
   appendHistory,
+  loadHistory,
   makeRunId,
   openFreshSession,
   printIdentity,
@@ -31,15 +32,19 @@ const HELP = `
 창을 닫으면 이 세션의 쿠키 · 캐시 · 방문 기록은 모두 삭제되고,
 다음 실행은 다른 IP / 쿠키 / 브라우저 정보로 열립니다.
 시작 URL 을 주지 않으면 config/urls.txt 의 URL 을 탭으로 엽니다 (없으면 안내 페이지만).
+--repeat 를 주면 브라우저를 닫을 때마다 새 IP·새 쿠키·새 브라우저로 다시 엽니다.
 
-IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 순으로 찾음):
-  phone   USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 새 IP 받기 (무료)
+IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 → (--require-ip-change 면) 반자동 순):
+  phone   USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 새 IP 받기 (무료, 완전 자동)
   proxy   config/proxies.txt 의 프록시 사용
+  manual  반자동: 폰 비행기모드를 직접 껐다 켜면 새 IP 가 잡힐 때까지 기다렸다가 진행 (USB 없이, 아이폰도 가능)
   none    IP 를 바꾸지 않음
 
 옵션:
-  --ip-mode <auto|phone|proxy|none>  IP 변경 방법 (기본 auto)
-  --require-ip-change      IP 를 바꿀 방법이 없으면 열지 않음
+  --repeat                 브라우저를 닫으면 새 IP 로 다시 열기 (첫 탭의 [모니터링 끝내기] 로 종료)
+  --max-sessions <n>       --repeat 일 때 최대 세션 수 (기본 0 = 제한 없음)
+  --ip-mode <auto|phone|proxy|manual|none>  IP 변경 방법 (기본 auto)
+  --require-ip-change      IP 를 바꿀 방법이 없으면 반자동으로 기다림 (없으면 같은 IP 로 열림)
   --max-ip-attempts <n>    새 IP 를 받을 때까지 폰 네트워크를 껐다 켜는 최대 횟수 (기본 5)
   --avoid-recent <n>       최근 n 번의 실행에서 쓴 IP 는 다시 쓰지 않음 (기본 100, 0 이면 직전 IP 만)
   --adb-method <auto|airplane|data>  폰에서 끊는 방법: 비행기모드 / 모바일 데이터 (기본 auto)
@@ -60,17 +65,67 @@ IP 변경 방법 (--ip-mode, 기본 auto: 폰 → 프록시 순으로 찾음):
 `;
 
 const ARG_SPEC = {
-  defaults: { headed: true, headless: false, closeAfter: 0 },
-  values: { '--close-after': 'closeAfter' },
-  flags: { '--headless': 'headless' },
-  ints: ['closeAfter'],
+  defaults: { headed: true, headless: false, closeAfter: 0, repeat: false, maxSessions: 0 },
+  values: { '--close-after': 'closeAfter', '--max-sessions': 'maxSessions' },
+  flags: { '--headless': 'headless', '--repeat': 'repeat' },
+  ints: ['closeAfter', 'maxSessions'],
 };
 
 const esc = (s) =>
   String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 
+const HISTORY_SHOWN = 50; // 첫 탭 옆에 보여줄 최근 접속 기록 수
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '-';
+  const p = (n) => String(n).padStart(2, '0');
+  return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 지금 세션 + 최근 기록에서 IP 별 사용 횟수 */
+function countIps(rows) {
+  const counts = new Map();
+  for (const r of rows) if (r.ip) counts.set(r.ip, (counts.get(r.ip) || 0) + 1);
+  return counts;
+}
+
+/** 첫 탭 옆 "최근 접속 IP 기록" 칸: 같은 IP 가 두 번 이상이면 빨간 "중복" 표시 */
+function buildHistoryHtml(current, history) {
+  const rows = [{ ...current, now: true }, ...history].slice(0, HISTORY_SHOWN);
+  const counts = countIps(rows);
+  const dups = [...counts].filter(([, c]) => c > 1);
+  const summary = dups.length
+    ? `<p class="dupsum bad">최근 ${rows.length}회 중 <b>중복 IP ${dups.length}개</b>: ${dups
+        .map(([ip, c]) => `${esc(ip)} (${c}회)`)
+        .join(', ')}</p>`
+    : `<p class="dupsum ok">최근 ${rows.length}회 접속 중 <b>중복 IP 없음</b></p>`;
+  const body = rows
+    .map((r) => {
+      const c = r.ip ? counts.get(r.ip) : 0;
+      const badge = c > 1 ? `<span class="badge red">중복 ${c}회</span>` : r.now ? '<span class="badge green">지금</span>' : '';
+      const browser = String(r.browser || '').split(' / ').slice(0, 2).join(' · ');
+      return (
+        `<tr class="${r.now ? 'now' : ''}${c > 1 ? ' dup' : ''}">` +
+        `<td>${r.now ? '지금' : esc(fmtTime(r.time))}</td>` +
+        `<td><span class="mono">${esc(r.ip || '-')}</span><div class="muted">${esc(browser)}</div></td>` +
+        `<td>${badge}</td></tr>`
+      );
+    })
+    .join('');
+  return `<aside class="side">
+  <h2>최근 접속 IP 기록</h2>
+  ${summary}
+  <div class="histwrap"><table class="hist">
+    <thead><tr><th>시간</th><th>IP / 브라우저</th><th></th></tr></thead>
+    <tbody>${body}</tbody>
+  </table></div>
+  <p class="muted">전체 기록: output\\history.jsonl</p>
+</aside>`;
+}
+
 /** 첫 탭에 보여줄 세션 정보 페이지 (네트워크 요청 없이 로컬에서 그림) */
-function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
+function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls, repeat = false, history = [], current }) {
   const o = profile.contextOptions;
   let ipBadge;
   if (!ip) ipBadge = ['gray', '확인 안 함'];
@@ -94,7 +149,21 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
   }
   * { box-sizing:border-box; }
   body { margin:0; background:var(--bg); color:var(--text); font:15px/1.55 system-ui,-apple-system,"Segoe UI","Malgun Gothic",sans-serif; }
-  main { max-width:760px; margin:0 auto; padding:28px 16px 40px; }
+  .layout { max-width:1180px; margin:0 auto; padding:28px 16px 40px; display:grid;
+            grid-template-columns:minmax(0,760px) 360px; gap:24px; justify-content:center; align-items:start; }
+  main { min-width:0; }
+  .side { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px 16px; }
+  .side h2 { margin:0 0 6px; font-size:15px; }
+  .dupsum { margin:0 0 10px; font-size:13px; } .dupsum.ok { color:#067647; } .dupsum.bad { color:#b42318; }
+  .histwrap { max-height:560px; overflow:auto; }
+  table.hist { width:100%; border-collapse:collapse; font-size:13px; }
+  .hist th { text-align:left; color:var(--muted); font-weight:500; padding:6px 4px; border-bottom:1px solid var(--line);
+             position:sticky; top:0; background:var(--card); }
+  .hist td { padding:6px 4px; border-bottom:1px solid var(--line); vertical-align:top; white-space:nowrap; }
+  .hist tr.now td { background:rgba(47,111,236,.08); }
+  .hist tr.dup .mono { color:#b42318; font-weight:600; }
+  .muted { color:var(--muted); font-size:12px; }
+  @media (max-width:1100px) { .layout { grid-template-columns:minmax(0,1fr); max-width:760px; } }
   h1 { font-size:22px; margin:0 0 4px; }
   .sub { color:var(--muted); margin:0 0 18px; }
   dl { background:var(--card); border:1px solid var(--line); border-radius:12px; margin:0; padding:6px 18px; }
@@ -113,9 +182,10 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
   ul { margin:0; padding-left:20px; } a { color:var(--accent); }
   .note { margin-top:22px; padding:12px 14px; border-radius:10px; background:var(--card); border:1px solid var(--line); }
   .id { color:var(--muted); font-size:12px; margin-top:14px; }
+  .stop { margin-top:14px; background:transparent; color:#d92d20; border:1px solid #d92d20; }
   @media (max-width:480px) { dl div { grid-template-columns:1fr; gap:2px; } }
 </style></head>
-<body><main>
+<body><div class="layout"><main>
   <h1>깨끗한 새 브라우저</h1>
   <p class="sub">쿠키 · 캐시 · 방문 기록이 전혀 없는 상태로 시작했습니다.</p>
   <dl>
@@ -129,10 +199,18 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
   </dl>
   <form id="go"><input id="u" type="text" inputmode="url" autocomplete="off" placeholder="방문할 주소 (예: news.naver.com)" autofocus><button>열기</button></form>
   ${links ? `<h2>바로가기</h2><ul>${links}</ul>` : ''}
-  <p class="note">모니터링이 끝나면 <b>브라우저 창을 닫으세요.</b> 이 세션의 쿠키 · 캐시 · 기록은 모두 삭제되고,
-  다음에 다시 실행하면 또 다른 IP · 쿠키 · 브라우저 정보로 열립니다.</p>
+  ${
+    repeat
+      ? `<p class="note">다 봤으면 <b>브라우저 창을 닫으세요.</b> 이 세션의 쿠키 · 캐시 · 기록은 모두 삭제되고,
+  <b>바로 새 IP · 새 쿠키 · 새 브라우저 정보로 다시 열립니다.</b></p>
+  <button id="stop" class="stop" type="button">모니터링 끝내기 (다시 열지 않고 종료)</button>`
+      : `<p class="note">모니터링이 끝나면 <b>브라우저 창을 닫으세요.</b> 이 세션의 쿠키 · 캐시 · 기록은 모두 삭제되고,
+  다음에 다시 실행하면 또 다른 IP · 쿠키 · 브라우저 정보로 열립니다.</p>`
+  }
   <p class="id">세션 ${esc(runId)}</p>
 </main>
+${current ? buildHistoryHtml(current, history) : ''}
+</div>
 <script>
   document.getElementById('go').addEventListener('submit', function (e) {
     e.preventDefault();
@@ -141,20 +219,28 @@ function buildInfoHtml({ runId, ip, prevIp, ipMethod, profile, urls }) {
     if (!/^https?:\\/\\//i.test(v)) v = 'https://' + v;
     location.href = v;
   });
+  var stop = document.getElementById('stop');
+  if (stop) stop.addEventListener('click', function () {
+    stop.disabled = true;
+    stop.textContent = '종료하는 중...';
+    if (window.admonStop) window.admonStop();
+  });
 </script>
 </body></html>`;
 }
 
-/** 사용자가 창(모든 탭)을 닫거나, 브라우저가 끝나거나, 제한 시간이 지나면 끝납니다. */
-function waitUntilDone(browser, context, closeAfterSec, onCookies) {
+/** 사용자가 창(모든 탭)을 닫거나, 브라우저가 끝나거나, 제한 시간이 지나거나, 중단 요청이 오면 끝납니다. */
+function waitUntilDone(browser, context, closeAfterSec, onCookies, control) {
   return new Promise((resolve) => {
     let done = false;
     const finish = (reason) => {
       if (done) return;
       done = true;
       clearInterval(snapshot);
+      control.finish = null;
       resolve(reason);
     };
+    control.finish = finish;
     // 브라우저가 먼저 끝나버려도 쿠키 비교를 할 수 있게 주기적으로 쿠키 목록을 받아 둡니다
     const take = () => context.cookies().then(onCookies, () => {});
     const snapshot = setInterval(take, 5000);
@@ -169,31 +255,20 @@ function waitUntilDone(browser, context, closeAfterSec, onCookies) {
     context.on('page', watch);
     browser.on('disconnected', () => finish('disconnected'));
     if (closeAfterSec > 0) setTimeout(() => finish('timeout'), closeAfterSec * 1000);
-    process.once('SIGINT', () => finish('interrupted'));
   });
 }
 
-/**
- * @param {string[]} argv
- * @param {{onReady?: (s:object) => any}} [hooks]  테스트용: 창이 열린 직후 호출
- */
-async function run(argv, hooks = {}) {
-  const o = parseArgs(argv, ARG_SPEC);
-  if (o.help) {
-    log(HELP);
-    return null;
-  }
-  if (o.headless) o.headed = false;
-
-  const urls = loadUrls(o);
-  const ipSetup = await prepareIpChange(o);
+/** 브라우저 세션 1번: 새 IP 확보 → 깨끗한 브라우저 열기 → 사용자가 닫을 때까지 대기 → 정리 */
+async function runSession(o, { urls, ipSetup, control, hooks }) {
   const prev = readJson(o.stateFile);
   const avoidIps = loadRecentIps(o, prev);
   const runId = makeRunId();
   log(`\n=== 깨끗한 브라우저 열기  (${runId}) ===`);
 
-  // 폰 테더링이면 브라우저를 열기 전에 통신사에서 새 IP 를 받아 둠
-  const renewal = ipSetup.mode === 'phone' ? await renewIpWithPhone(o, ipSetup.phone, avoidIps) : null;
+  // 폰(자동/반자동)이면 브라우저를 열기 전에 새 IP 를 확보
+  const renewal = await obtainNewIp(o, ipSetup, avoidIps, () => control.stop);
+  if (renewal === false || control.stop) return null;
+
   const session = await openFreshSession(o, ipSetup.proxies, prev, { fitToScreen: true, avoidIps });
   const { browser, context, profile, proxy, ip } = session;
   const ipMethod = describeIpMethod(ipSetup, { proxy, renewal });
@@ -204,21 +279,42 @@ async function run(argv, hooks = {}) {
   saveState(o, { runId, ip, proxy, profile, cookieKeys: [] });
 
   let lastCookies = [];
-  const done = waitUntilDone(browser, context, o.closeAfter, (c) => {
-    lastCookies = c;
-  });
+  const done = waitUntilDone(browser, context, o.closeAfter, (c) => (lastCookies = c), control);
 
+  // 첫 탭: 세션 정보 (+ 반복 모드면 [모니터링 끝내기] 버튼)
   const info = await context.newPage();
-  await info.setContent(buildInfoHtml({ runId, ip, prevIp: prev && prev.ip, ipMethod, profile, urls }));
+  if (o.repeat) {
+    await info.exposeBinding('admonStop', (source) => {
+      if (source.frame.url() !== 'about:blank') return; // 안내 페이지에서 누른 것만 받음
+      control.stop = true;
+      if (control.finish) control.finish('stopped');
+    });
+  }
+  const history = loadHistory(o.outDir, HISTORY_SHOWN - 1);
+  const current = { time: new Date().toISOString(), ip, ipMode: ipSetup.mode, browser: profile.summary };
+  const used = ip ? history.filter((h) => h.ip === ip).length : 0;
+  log(`IP 기록   : 최근 ${history.length}회 접속 중 이 IP 사용 ${used}번${used ? ' (중복!)' : ' (중복 없음)'}`);
+  await info.setContent(
+    buildInfoHtml({ runId, ip, prevIp: prev && prev.ip, ipMethod, profile, urls, repeat: o.repeat, history, current })
+  );
+
+  // 시작 URL 탭들 (첫 번째 URL 탭을 맨 앞에 보여줌)
+  let front = info;
   for (const u of urls) {
     const p = await context.newPage();
+    if (front === info) front = p;
     p.goto(u, { timeout: 60000 }).catch((e) => warn(`[경고] ${u} 열기 실패: ${String(e.message).split('\n')[0]}`));
   }
-  await info.bringToFront().catch(() => {});
+  await front.bringToFront().catch(() => {});
 
   log('\n브라우저가 열렸습니다. 모니터링이 끝나면 브라우저 창을 닫으세요.');
-  log('(창을 닫으면 이 세션의 쿠키·캐시·방문 기록은 모두 삭제됩니다)');
-  if (hooks.onReady) await hooks.onReady({ browser, context, profile, proxy, ip, info });
+  if (o.repeat) {
+    log('(창을 닫으면 이 세션의 데이터는 모두 삭제되고, 새 IP·새 쿠키·새 브라우저로 바로 다시 열립니다.');
+    log(' 완전히 끝내려면 첫 탭의 [모니터링 끝내기] 버튼을 누르거나 이 검은 창을 닫으세요.)');
+  } else {
+    log('(창을 닫으면 이 세션의 쿠키·캐시·방문 기록은 모두 삭제됩니다)');
+  }
+  if (hooks.onReady) await hooks.onReady({ browser, context, profile, proxy, ip, info, control });
 
   const reason = await done;
   if (browser.isConnected()) lastCookies = await context.cookies().catch(() => lastCookies);
@@ -241,8 +337,46 @@ async function run(argv, hooks = {}) {
 
   log(`\n쿠키      : 이번 세션에서 받은 쿠키 ${cookieLine(cookies)}`);
   log('완료      : 브라우저를 닫았습니다. 이 세션의 쿠키·캐시·방문 기록은 모두 삭제되었습니다.');
-  log('            다음에 다시 실행하면 다른 IP·쿠키·브라우저 정보로 열립니다.');
+  if (!o.repeat) log('            다음에 다시 실행하면 다른 IP·쿠키·브라우저 정보로 열립니다.');
   return { runId, ip, proxy, profile, cookies, reason };
+}
+
+/**
+ * @param {string[]} argv
+ * @param {{onReady?: (s:object) => any}} [hooks]  테스트용: 창이 열린 직후 호출
+ * @returns 반복 모드면 세션 결과 배열, 아니면 세션 결과 하나
+ */
+async function run(argv, hooks = {}) {
+  const o = parseArgs(argv, ARG_SPEC);
+  if (o.help) {
+    log(HELP);
+    return null;
+  }
+  if (o.headless) o.headed = false;
+
+  const urls = loadUrls(o);
+  const ipSetup = await prepareIpChange(o);
+
+  const control = { stop: false, finish: null };
+  const onSigint = () => {
+    control.stop = true;
+    if (control.finish) control.finish('interrupted');
+  };
+  process.on('SIGINT', onSigint);
+
+  const results = [];
+  try {
+    for (let n = 1; ; n++) {
+      const r = await runSession(o, { urls, ipSetup, control, hooks });
+      if (r) results.push(r);
+      if (!r || !o.repeat || control.stop || (o.maxSessions > 0 && n >= o.maxSessions)) break;
+      log('\n▶ 새 IP · 새 쿠키 · 새 브라우저 정보로 다시 엽니다...');
+    }
+  } finally {
+    process.off('SIGINT', onSigint);
+  }
+  if (o.repeat) log(`\n모니터링을 끝냈습니다. (브라우저 세션 ${results.length}번)`);
+  return o.repeat ? results : results[0] || null;
 }
 
 if (require.main === module) {

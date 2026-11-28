@@ -2,19 +2,20 @@
 /**
  * IP 를 바꾸는 방법을 정하고, 실행마다 새 IP 를 확보합니다.
  *
- *  - phone : USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 통신사에서 새 IP 를 받음 (무료)
- *  - proxy : config/proxies.txt 의 프록시를 돌려 씀
- *  - none  : 바꿀 방법이 없음 (쿠키와 브라우저 정보만 바뀜)
+ *  - phone  : USB 테더링 중인 안드로이드 폰의 비행기모드를 껐다 켜서 통신사에서 새 IP 를 받음 (무료, 완전 자동)
+ *  - proxy  : config/proxies.txt 의 프록시를 돌려 씀
+ *  - manual : 사용자가 폰 비행기모드를 직접 껐다 켜고 핫스팟/테더링을 다시 연결하면,
+ *             새 IP 가 잡힐 때까지 기다렸다가 진행 (USB 케이블 없이, 아이폰도 가능)
+ *  - none   : 바꿀 방법이 없음 (쿠키와 브라우저 정보만 바뀜)
  *
  * "새 IP" = 직전 실행 IP 와도, 최근 N 번(기본 100번)의 실행에서 쓴 IP 와도 다른 IP.
  */
-const fs = require('node:fs');
-const path = require('node:path');
 const http = require('node:http');
 const https = require('node:https');
 
 const { loadProxies } = require('./proxy');
 const { findAdb, connectPhone } = require('./adb');
+const { loadHistory } = require('./common');
 
 const log = (...a) => console.log(...a);
 const warn = (...a) => console.warn(...a);
@@ -80,28 +81,18 @@ async function waitForIp(url, totalMs) {
 function loadRecentIps(o, prev) {
   const ips = new Set();
   if (prev && prev.ip) ips.add(prev.ip);
-  const file = path.join(o.outDir, 'history.jsonl');
-  if (o.avoidRecent > 0 && fs.existsSync(file)) {
-    const lines = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).slice(-o.avoidRecent);
-    for (const l of lines) {
-      try {
-        const ip = JSON.parse(l).ip;
-        if (ip) ips.add(ip);
-      } catch {
-        /* 깨진 줄 무시 */
-      }
-    }
-  }
+  for (const h of loadHistory(o.outDir, o.avoidRecent)) if (h.ip) ips.add(h.ip);
   return ips;
 }
 
 // ---------------------------------------------------------------- 방법 결정
 
 /**
- * @returns {Promise<{mode:'phone'|'proxy'|'none', proxies:object[], phone?:object}>}
+ * @returns {Promise<{mode:'phone'|'proxy'|'manual'|'none', proxies:object[], phone?:object}>}
  */
 async function prepareIpChange(o) {
-  const want = o.ipMode; // auto | phone | proxy | none
+  const want = o.ipMode; // auto | phone | proxy | manual | none
+  if (want === 'manual') return { mode: 'manual', proxies: [] };
   const proxies = want === 'none' ? [] : loadProxies(o.proxiesFile, warn);
 
   if (want === 'auto' || want === 'phone') {
@@ -138,9 +129,16 @@ async function prepareIpChange(o) {
     if (want === 'proxy') throw new Error(`프록시가 없습니다 (${o.proxiesFile}).`);
   }
 
-  const msg = 'IP 를 바꿀 방법이 없습니다: USB 테더링 중인 안드로이드 폰도, config/proxies.txt 의 프록시도 없습니다.';
-  if (o.requireIpChange) throw new Error(`${msg}${PHONE_SETUP_HELP}`);
-  warn(`[경고] ${msg}\n       IP 는 바뀌지 않고 쿠키와 브라우저 정보만 새로 바뀝니다.${PHONE_SETUP_HELP}`);
+  if (want === 'none') return { mode: 'none', proxies: [] };
+
+  const msg = 'USB 로 연결된 안드로이드 폰(USB 디버깅)도, config/proxies.txt 의 프록시도 없습니다.';
+  if (o.requireIpChange) {
+    // 자동으로 바꿀 수단이 없으면, 사용자가 폰에서 직접 IP 를 바꾸는 것을 기다리는 반자동 방식으로
+    log(`[IP 변경] ${msg}`);
+    log('[IP 변경] 반자동 방식: 폰 비행기모드를 직접 껐다 켜면, 새 IP 가 잡힐 때 자동으로 진행합니다.');
+    return { mode: 'manual', proxies: [] };
+  }
+  warn(`[경고] IP 를 바꿀 방법이 없습니다: ${msg}\n       IP 는 바뀌지 않고 쿠키와 브라우저 정보만 새로 바뀝니다.${PHONE_SETUP_HELP}`);
   return { mode: 'none', proxies: [] };
 }
 
@@ -193,13 +191,70 @@ async function renewIpWithPhone(o, phone, avoidIps) {
   throw new Error(`${o.maxIpAttempts}번 바꿔 봤지만 새 IP 를 받지 못했습니다. 잠시 후 다시 실행하세요.`);
 }
 
+// ---------------------------------------------------------------- 반자동: 사용자가 직접 IP 를 바꿀 때까지 대기
+
+/**
+ * 지금 IP 가 직전/최근에 쓴 IP 면, 사용자가 폰에서 IP 를 바꿀 때까지 기다립니다.
+ * 새 IP 가 잡히면 3초 뒤 한 번 더 확인해서(연결이 안정됐는지) 돌려줍니다.
+ * @param {() => boolean} shouldStop  true 가 되면 기다리기를 멈추고 null 을 돌려줌
+ */
+async function waitForManualIpChange(o, avoidIps, shouldStop = () => false) {
+  const url = o.ipCheckUrl;
+  const first = await getPublicIp(url).catch(() => null);
+  if (first && !avoidIps.has(first)) {
+    log(`[IP 변경] 지금 IP ${first} 는 최근에 쓰지 않은 IP 입니다.`);
+    return { ip: first, waited: false };
+  }
+  log('');
+  log(`[IP 변경] 지금 IP ${first || '(인터넷 연결 안 됨)'}${first ? ' 는 직전/최근에 쓴 IP 입니다.' : ''}`);
+  log('  ▶ 폰에서 비행기모드를 켰다가 끄고, 핫스팟(또는 USB 테더링)을 다시 켜서 PC 를 연결하세요.');
+  log('  ▶ 새 IP 가 잡히면 자동으로 브라우저를 엽니다. (그만하려면 이 검은 창을 닫으세요)');
+  let shown = first;
+  while (!shouldStop()) {
+    await sleep(3000);
+    const now = await getPublicIp(url, 5000).catch(() => null);
+    if (now !== shown) {
+      log(`  지금 IP: ${now || '(연결 끊김 - 다시 연결되기를 기다리는 중)'}${now && avoidIps.has(now) ? ' (최근에 쓴 IP)' : ''}`);
+      shown = now;
+    }
+    if (now && !avoidIps.has(now)) {
+      await sleep(3000);
+      if ((await getPublicIp(url, 5000).catch(() => null)) === now) {
+        log(`[IP 변경] 새 IP 확인: ${now}`);
+        return { ip: now, waited: true };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 세션을 열기 전에 새 IP 를 확보합니다 (폰 자동 / 반자동). 프록시와 none 은 여기서 할 일 없음.
+ * @returns {Promise<object|null|false>}  확보 결과, 할 일 없으면 null, 사용자가 중단하면 false
+ */
+async function obtainNewIp(o, ipSetup, avoidIps, shouldStop) {
+  if (ipSetup.mode === 'phone') return renewIpWithPhone(o, ipSetup.phone, avoidIps);
+  if (ipSetup.mode === 'manual') return (await waitForManualIpChange(o, avoidIps, shouldStop)) || false;
+  return null;
+}
+
 /** 화면/콘솔에 보여줄 "IP 변경 방법" 설명 */
 function describeIpMethod(ipSetup, { proxy, renewal } = {}) {
   if (ipSetup.mode === 'phone') {
     return `휴대폰 테더링 - ${ipSetup.phone.label}, ${ipSetup.phone.methodLabel}${renewal ? ` ${renewal.attempts}회` : ''}`;
   }
   if (ipSetup.mode === 'proxy') return proxy ? `프록시 ${proxy.label}` : '프록시';
+  if (ipSetup.mode === 'manual') return '반자동 - 폰에서 직접 바꾼 IP (최근에 안 쓴 IP 확인됨)';
   return null;
 }
 
-module.exports = { prepareIpChange, renewIpWithPhone, loadRecentIps, getPublicIp, describeIpMethod, PHONE_SETUP_HELP };
+module.exports = {
+  prepareIpChange,
+  renewIpWithPhone,
+  waitForManualIpChange,
+  obtainNewIp,
+  loadRecentIps,
+  getPublicIp,
+  describeIpMethod,
+  PHONE_SETUP_HELP,
+};

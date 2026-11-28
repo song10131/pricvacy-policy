@@ -16,7 +16,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const { prepareIpChange, renewIpWithPhone, loadRecentIps, describeIpMethod } = require('./ipchange');
+const { prepareIpChange, obtainNewIp, loadRecentIps, describeIpMethod } = require('./ipchange');
 const { loadAdPatterns, createAdMatcher, autoScroll, findAdSlots, collectAdFrames, trunc } = require('./adDetect');
 const {
   ROOT,
@@ -58,7 +58,7 @@ URL 을 주지 않으면 config/urls.txt 의 URL 을 사용합니다.
   --ip-check-url <URL|none>  출구 IP 확인 주소 (기본 https://api.ipify.org?format=json)
   --max-proxy-attempts <n> 프록시 재시도 최대 횟수 (기본 5)
   --max-ad-shots <n>       페이지당 광고 요소 스크린샷 최대 개수 (기본 20)
-  --ip-mode <auto|phone|proxy|none>  IP 변경 방법 (기본 auto: USB 테더링 폰 → 프록시 순으로 찾음)
+  --ip-mode <auto|phone|proxy|manual|none>  IP 변경 방법 (기본 auto: USB 테더링 폰 → 프록시 순으로 찾음)
   --require-ip-change      IP 를 바꿀 방법이 없으면 실행하지 않음
   --max-ip-attempts <n>    새 IP 를 받을 때까지 폰 네트워크를 껐다 켜는 최대 횟수 (기본 5)
   --avoid-recent <n>       최근 n 번의 실행에서 쓴 IP 는 다시 쓰지 않음 (기본 100)
@@ -145,7 +145,7 @@ async function runOnce(n, o, ctx) {
   const startedAt = new Date().toISOString();
 
   log(`\n=== 실행 #${n}  (${runId}) ===`);
-  const renewal = ipSetup.mode === 'phone' ? await renewIpWithPhone(o, ipSetup.phone, avoidIps) : null;
+  const renewal = await obtainNewIp(o, ipSetup, avoidIps, () => false);
   const session = await openFreshSession(o, ipSetup.proxies, prev, { track, avoidIps });
   const { browser, context, profile, proxy, ip } = session;
   const ipMethod = describeIpMethod(ipSetup, { proxy, renewal });
