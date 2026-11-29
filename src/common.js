@@ -9,6 +9,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { execFile } = require('node:child_process');
 const { chromium } = require('playwright');
 
 const { generateProfile } = require('./fingerprint');
@@ -183,11 +184,14 @@ function displayPath(p) {
 
 // ---------------------------------------------------------------- 세션
 
+/**
+ * 출구 IP 확인. 페이지(창)를 열지 않고 브라우저 컨텍스트의 요청 기능으로 확인합니다.
+ * (브라우저와 같은 프록시를 거치므로 사이트가 보는 IP 와 같음)
+ */
 async function checkExitIp(context, url) {
-  const page = await context.newPage();
+  const resp = await context.request.get(url, { timeout: 20000, failOnStatusCode: false });
   try {
-    const resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 20000 });
-    if (!resp || !resp.ok()) throw new Error(`IP 확인 응답 오류 (HTTP ${resp ? resp.status() : '없음'})`);
+    if (!resp.ok()) throw new Error(`IP 확인 응답 오류 (HTTP ${resp.status()})`);
     const text = (await resp.text()).trim();
     try {
       const j = JSON.parse(text);
@@ -196,16 +200,39 @@ async function checkExitIp(context, url) {
       return text.slice(0, 64);
     }
   } finally {
-    await page.close().catch(() => {});
+    await resp.dispose().catch(() => {});
   }
 }
 
-/** 창을 띄우는 모드에서 실제 모니터의 사용 가능 영역을 잽니다 (프로필 창이 화면 밖으로 넘치지 않게). */
+/** 윈도우: 창을 띄우지 않고 작업 영역(작업표시줄 뺀 화면) 크기를 물어봄 */
+function windowsWorkingArea() {
+  const script =
+    'Add-Type -AssemblyName System.Windows.Forms; $a=[System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea; "$($a.Width)x$($a.Height)"';
+  return new Promise((resolve, reject) => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], { windowsHide: true, timeout: 15000 }, (err, out) => {
+      const m = /(\d+)x(\d+)/.exec(String(out || ''));
+      if (err || !m) return reject(err || new Error('화면 크기를 알 수 없음'));
+      resolve({ width: Number(m[1]), height: Number(m[2]) });
+    });
+  });
+}
+
+let screenCache = null;
+/**
+ * 창을 띄우는 모드에서 실제 모니터의 사용 가능 영역을 잽니다 (프로필 창이 화면 밖으로 넘치지 않게).
+ * 윈도우는 창 없이 시스템에 물어보고, 그 밖의 OS 는 잠깐 창을 띄워 잽니다. 한 번 잰 값은 계속 씁니다.
+ */
 async function measureScreen(browser) {
+  if (screenCache) return screenCache;
+  if (process.platform === 'win32') {
+    screenCache = await windowsWorkingArea().catch(() => null);
+    if (screenCache) return screenCache;
+  }
   const ctx = await browser.newContext({ viewport: null });
   try {
     const page = await ctx.newPage();
-    return await page.evaluate(() => ({ width: screen.availWidth, height: screen.availHeight }));
+    screenCache = await page.evaluate(() => ({ width: screen.availWidth, height: screen.availHeight }));
+    return screenCache;
   } finally {
     await ctx.close().catch(() => {});
   }
